@@ -1,28 +1,42 @@
 """
-NHG Field Data Backup Script
-=============================
+NHG Data Backup Script
+======================
 
-Creates a timestamped, compressed (.zip) backup of the NHG Field Data
-Management folder, along with a SHA256 checksum, a human-readable manifest,
-and a run log. Designed to be run manually or via Windows Task Scheduler.
+Creates timestamped, compressed (.zip) backups of NHG OneDrive folders, along
+with SHA256 checksums, human-readable manifests, and run logs. Designed to be
+run manually or via Windows Task Scheduler.
+
+Two backup "sections" are supported:
+    - field : NHG Field - Data Management        (single folder)
+    - group : NHG Group - General + Resources +
+              Administration Documents +
+              Data Management Documents (excluding 02_MECHE) +
+              Field Work                          (5 folders, one combined zip)
 
 Backup Strategy Context (3-2-1 rule):
     - Copy 1: Live working files in OneDrive (already exists)
     - Copy 2: This zipped snapshot in 14_backups/ (created here)
     - Copy 3: External drive copy (manual, by dragging the zip out)
 
-Outputs (per run, all written to the destination folder):
-    - NHG_Backup_YYYY-MM-DD_HHMM.zip               -> the archive
-    - NHG_Backup_YYYY-MM-DD_HHMM.sha256            -> integrity checksum
-    - NHG_Backup_YYYY-MM-DD_HHMM_manifest.txt      -> file listing for humans
-    - NHG_Backup_YYYY-MM-DD_HHMM.log               -> run log
+Outputs per section (all written to that section's destination folder):
+    - <PREFIX>_YYYY-MM-DD_HHMM.zip               -> the archive
+    - <PREFIX>_YYYY-MM-DD_HHMM.sha256            -> integrity checksum
+    - <PREFIX>_YYYY-MM-DD_HHMM_manifest.txt      -> file listing for humans
+    - <PREFIX>_YYYY-MM-DD_HHMM.log               -> run log
+
+  where <PREFIX> is "NHG_Backup" for field, "NHG_Group_Backup" for group.
 
 Usage:
-    python nhg_backup.py                  # normal run
-    python nhg_backup.py --dry-run        # preview without creating zip
-    python nhg_backup.py --verbose        # extra logging detail
-    python nhg_backup.py --force          # overwrite if today's backup exists
-    python nhg_backup.py --allow-cloud    # bypass cloud-only file check (NOT recommended)
+    python backup_code.py                       # both sections (field + group)
+    python backup_code.py --section group       # group only
+    python backup_code.py --section field       # field only
+    python backup_code.py --section all         # explicit "both" (same as default)
+    python backup_code.py --dry-run             # preview without creating zip
+    python backup_code.py --verbose             # extra logging detail
+    python backup_code.py --force               # overwrite if today's backup exists
+    python backup_code.py --allow-cloud         # bypass cloud-only file check (NOT recommended)
+
+Flags combine: e.g. `python backup_code.py --section group --dry-run`.
 
 Author: NHG Lab
 """
@@ -60,15 +74,67 @@ except ImportError:
 # hunting through the code. Paths use forward slashes; Path() handles
 # Windows backslash conversion for us.
 
-# Source folder we're backing up. Username is auto-detected at runtime so the
-# script is portable across lab members' machines.
-SOURCE_SUBPATH = "OneDrive - UNBC/NHG Field - Data Management"
-
-# Destination folder for the zip + sidecar files. Lives INSIDE the source
-# folder per the lab's convention, which means we MUST exclude it from the
-# zip itself (otherwise every backup would balloon by including all previous
-# backups -- the recursion footgun).
-DEST_SUBPATH = "OneDrive - UNBC/NHG Field - Data Management/14_backups"
+# Section configuration. Each section is one logical backup run that produces
+# one zip + sidecars. Username is auto-detected at runtime so paths are
+# portable across lab members' machines.
+#
+# Per-section keys:
+#   archive_root_subpath
+#       The path used as the BASE for arcnames (paths stored inside the zip)
+#       and for relative-path display. Files appear in the zip with paths
+#       relative to this root. Must be an ancestor of every entry in
+#       source_subpaths.
+#   source_subpaths
+#       List of folders to actually walk. For single-folder sections this is
+#       just the archive root; for multi-folder sections the archive root is
+#       a common parent and the sources are siblings under it.
+#   dest_subpath
+#       Where the zip + sidecars get written. Lives INSIDE one of the source
+#       folders per lab convention; recursion is prevented because "14_backups"
+#       is in EXCLUDED_DIRS (matched by component name).
+#   output_prefix
+#       Filename stem for outputs. Final names: <prefix>_<timestamp>.{zip,sha256,log}
+#       and <prefix>_<timestamp>_manifest.txt.
+#   extra_excluded_relpaths
+#       Path-prefix exclusions evaluated relative to archive_root_subpath. Use
+#       this for path-specific skips (e.g. "skip 02_MECHE only inside the
+#       Data Management folder, not anywhere else"). Names in EXCLUDED_DIRS
+#       still apply globally on top of these.
+SECTIONS = {
+    "field": {
+        "archive_root_subpath": "OneDrive - UNBC/NHG Field - Data Management",
+        "source_subpaths": [
+            "OneDrive - UNBC/NHG Field - Data Management",
+        ],
+        "dest_subpath": "OneDrive - UNBC/NHG Field - Data Management/14_backups",
+        "output_prefix": "NHG_Backup",
+        "extra_excluded_relpaths": [],
+    },
+    "group": {
+        # Archive root is the OneDrive - UNBC parent so the 5 NHG Group folders
+        # appear at the top of the zip with their full names (e.g.
+        # "NHG Group - General/...", "NHG Group-💾Data Management - Documents/...").
+        "archive_root_subpath": "OneDrive - UNBC",
+        "source_subpaths": [
+            "OneDrive - UNBC/NHG Group - General",
+            "OneDrive - UNBC/NHG Group - Resources",
+            "OneDrive - UNBC/NHG Group-📃Administration - Documents",
+            "OneDrive - UNBC/NHG Group-💾Data Management - Documents",
+            "OneDrive - UNBC/NHG Group - 🚁Field Work",
+        ],
+        # Group's zip lands inside the Data Management folder's 14_backups,
+        # mirroring the field convention. The 14_backups name is in
+        # EXCLUDED_DIRS so we won't recurse into ourselves.
+        "dest_subpath": "OneDrive - UNBC/NHG Group-💾Data Management - Documents/14_backups",
+        "output_prefix": "NHG_Group_Backup",
+        # Skip 02_MECHE ONLY when it appears under the Data Management folder.
+        # Path-specific (rather than a global EXCLUDED_DIRS entry) so an
+        # unrelated 02_MECHE folder elsewhere wouldn't be silently dropped.
+        "extra_excluded_relpaths": [
+            "NHG Group-💾Data Management - Documents/02_MECHE",
+        ],
+    },
+}
 
 # Folders / files / patterns to exclude from the zip. These are matched
 # against path components (case-insensitive) -- if any component of a file's
@@ -171,28 +237,50 @@ def is_cloud_only_file(file_path: Path) -> bool:
                          | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
 
 
-def should_exclude(path: Path, source_root: Path) -> bool:
+def should_exclude(path: Path, archive_root: Path,
+                   extra_excluded_relpaths: list[str] | None = None) -> bool:
     """
     Decide whether a given file path should be excluded from the backup.
 
-    Checks the path's components (relative to the source root) against the
-    EXCLUDED_DIRS set, and the filename against EXCLUDED_FILES. All matching
-    is case-insensitive because Windows paths are case-insensitive in practice.
+    Three layers of exclusion (a hit on any one excludes the file):
+        1. Component-name match against EXCLUDED_DIRS (anywhere in the path,
+           case-insensitive). This is how 14_backups, .git, etc. are skipped
+           regardless of where they appear.
+        2. Filename match against EXCLUDED_FILES (case-insensitive). OS junk
+           files like Thumbs.db, .DS_Store, desktop.ini.
+        3. Path-prefix match against extra_excluded_relpaths (relative to
+           archive_root). Use for path-specific skips that should NOT apply
+           globally -- e.g. "skip 02_MECHE only when under the Data
+           Management folder, not anywhere else".
+
+    All matching is case-insensitive because Windows paths are
+    case-insensitive in practice.
     """
     try:
-        rel = path.relative_to(source_root)
+        rel = path.relative_to(archive_root)
     except ValueError:
-        # Path isn't under source_root somehow -- exclude defensively.
+        # Path isn't under archive_root somehow -- exclude defensively.
         return True
 
-    # Check each directory component (e.g. "foo/bar/baz.txt" -> ["foo", "bar"])
+    # Layer 1: component-name match. (e.g. "foo/bar/baz.txt" -> ["foo", "bar"])
     for part in rel.parts[:-1]:
         if part.lower() in EXCLUDED_DIRS:
             return True
 
-    # Check the filename itself
+    # Layer 2: filename match
     if rel.name.lower() in EXCLUDED_FILES:
         return True
+
+    # Layer 3: path-prefix match. We compare lowercased POSIX strings so
+    # comparisons are stable across Windows backslashes and case differences.
+    # A file is excluded if its relative path equals an entry OR is a
+    # descendant of one (i.e. starts with "<entry>/").
+    if extra_excluded_relpaths:
+        rel_str = rel.as_posix().lower()
+        for entry in extra_excluded_relpaths:
+            entry_norm = entry.replace("\\", "/").strip("/").lower()
+            if rel_str == entry_norm or rel_str.startswith(entry_norm + "/"):
+                return True
 
     return False
 
@@ -242,50 +330,61 @@ def setup_logging(log_file: Path, verbose: bool) -> logging.Logger:
 # Core steps
 # ----------------------------------------------------------------------------
 
-def scan_source(source: Path, logger: logging.Logger) -> tuple[list[Path], list[Path], int]:
+def scan_sources(sources: list[Path], archive_root: Path,
+                 extra_excluded_relpaths: list[str],
+                 logger: logging.Logger) -> tuple[list[Path], list[Path], int]:
     """
-    Walk the source folder and produce three things:
+    Walk one or more source folders and produce three things:
         1. files_to_backup   -- list of files we WILL include in the zip
         2. cloud_only_files  -- list of files that are OneDrive cloud-only
                                 (we abort if this list is non-empty unless
                                 --allow-cloud is set)
         3. total_size_bytes  -- sum of sizes for files_to_backup
 
-    Done in one pass for efficiency over 15+ GB of files.
+    All exclusions and arcname-relative paths are computed against
+    archive_root, which must be an ancestor of every source. For single-folder
+    sections, archive_root and the lone source are the same path.
+
+    Done in one combined pass so totals and progress reporting cover the
+    whole zip, not per-source slices.
     """
-    logger.info(f"Scanning source folder: {source}")
     files_to_backup: list[Path] = []
     cloud_only_files: list[Path] = []
     total_size = 0
 
-    # Path.rglob('*') is the simplest recursive walk. We could use os.walk
-    # for slightly better performance on very deep trees, but for this size
-    # of dataset the difference is negligible and rglob is more readable.
-    for path in source.rglob("*"):
-        # Skip directories themselves; we only care about files. Empty
-        # directories will not be preserved in the zip, but that's fine for
-        # research data -- empty folders carry no information.
-        if not path.is_file():
-            continue
+    for source in sources:
+        logger.info(f"Scanning source folder: {source}")
 
-        # Apply exclusion rules before doing the (more expensive) cloud-only
-        # check. No point checking attributes on files we'll skip anyway.
-        if should_exclude(path, source):
-            logger.debug(f"Excluded: {path.relative_to(source)}")
-            continue
+        # Path.rglob('*') is the simplest recursive walk. We could use os.walk
+        # for slightly better performance on very deep trees, but for this
+        # size of dataset the difference is negligible and rglob is more
+        # readable.
+        for path in source.rglob("*"):
+            # Skip directories themselves; we only care about files. Empty
+            # directories will not be preserved in the zip, but that's fine
+            # for research data -- empty folders carry no information.
+            if not path.is_file():
+                continue
 
-        # Cloud-only check. This is the critical safety gate.
-        if is_cloud_only_file(path):
-            cloud_only_files.append(path)
-            continue  # Don't add to backup list; we'll abort later
+            # Apply exclusion rules before doing the (more expensive)
+            # cloud-only check. No point checking attributes on files we'll
+            # skip anyway.
+            if should_exclude(path, archive_root, extra_excluded_relpaths):
+                logger.debug(f"Excluded: {path.relative_to(archive_root)}")
+                continue
 
-        files_to_backup.append(path)
-        try:
-            total_size += path.stat().st_size
-        except OSError as e:
-            # File vanished between rglob and stat (rare but possible if
-            # OneDrive is actively syncing). Log and skip.
-            logger.warning(f"Could not stat {path}: {e}")
+            # Cloud-only check. This is the critical safety gate.
+            if is_cloud_only_file(path):
+                cloud_only_files.append(path)
+                continue  # Don't add to backup list; we'll abort later
+
+            files_to_backup.append(path)
+            try:
+                total_size += path.stat().st_size
+            except OSError as e:
+                # File vanished between rglob and stat (rare but possible if
+                # OneDrive is actively syncing). Log and skip.
+                logger.warning(f"Could not stat {path}: {e}")
 
     logger.info(f"Found {len(files_to_backup):,} files to back up "
                 f"({format_size(total_size)})")
@@ -295,7 +394,7 @@ def scan_source(source: Path, logger: logging.Logger) -> tuple[list[Path], list[
     return files_to_backup, cloud_only_files, total_size
 
 
-def create_zip(files: list[Path], source: Path, zip_path: Path,
+def create_zip(files: list[Path], archive_root: Path, zip_path: Path,
                total_size: int, logger: logging.Logger) -> tuple[int, list[Path]]:
     """
     Create the zip archive. Returns (count_succeeded, list_of_failed_files).
@@ -337,9 +436,12 @@ def create_zip(files: list[Path], source: Path, zip_path: Path,
         for file_path in files:
             try:
                 # arcname is the path stored INSIDE the zip. We make it
-                # relative to source so the zip extracts cleanly without
+                # relative to archive_root so the zip extracts cleanly without
                 # recreating the entire C:/Users/.../OneDrive/... prefix.
-                arcname = file_path.relative_to(source)
+                # For multi-source sections the archive_root is the common
+                # parent, so each top-level folder appears under it inside
+                # the zip.
+                arcname = file_path.relative_to(archive_root)
                 zf.write(file_path, arcname=arcname)
                 succeeded += 1
 
@@ -351,7 +453,7 @@ def create_zip(files: list[Path], source: Path, zip_path: Path,
 
             except (OSError, zipfile.BadZipFile, PermissionError) as e:
                 # Common cause: file locked by another process (Excel, R session)
-                logger.warning(f"Failed to add {file_path.relative_to(source)}: {e}")
+                logger.warning(f"Failed to add {file_path.relative_to(archive_root)}: {e}")
                 failed.append(file_path)
                 continue
 
@@ -381,24 +483,30 @@ def compute_sha256(file_path: Path, logger: logging.Logger) -> str:
     return digest
 
 
-def write_manifest(files: list[Path], source: Path, manifest_path: Path,
-                   failed: list[Path], excluded_count: int,
+def write_manifest(files: list[Path], archive_root: Path,
+                   sources: list[Path], section_label: str,
+                   manifest_path: Path, failed: list[Path],
                    logger: logging.Logger) -> None:
     """
     Write a human-readable manifest of what's in the backup. This is the
     "professor opens it in Notepad" artifact -- plain text, sorted, with
     sizes and modification dates so non-technical users can verify contents
     without unpacking the zip.
+
+    Paths in the manifest are relative to archive_root, matching how they
+    appear inside the zip itself.
     """
     logger.info(f"Writing manifest: {manifest_path}")
 
     # Sort by relative path for predictable, browsable output
-    sorted_files = sorted(files, key=lambda p: str(p.relative_to(source)).lower())
+    sorted_files = sorted(files, key=lambda p: str(p.relative_to(archive_root)).lower())
 
     with open(manifest_path, "w", encoding="utf-8") as f:
-        f.write(f"NHG Field Data Backup Manifest\n")
+        f.write(f"NHG {section_label} Backup Manifest\n")
         f.write(f"Generated: {datetime.now().isoformat(timespec='seconds')}\n")
-        f.write(f"Source: {source}\n")
+        f.write(f"Archive root: {archive_root}\n")
+        for src in sources:
+            f.write(f"Source: {src}\n")
         f.write(f"Files included: {len(sorted_files):,}\n")
         f.write(f"Files failed: {len(failed):,}\n")
         f.write("=" * 100 + "\n")
@@ -410,54 +518,46 @@ def write_manifest(files: list[Path], source: Path, manifest_path: Path,
                 st = fp.stat()
                 size = format_size(st.st_size)
                 mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                rel = fp.relative_to(source)
+                rel = fp.relative_to(archive_root)
                 f.write(f"{size:>15}  {mtime:<20}  {rel}\n")
             except OSError as e:
-                f.write(f"{'?':>15}  {'?':<20}  {fp.relative_to(source)}  [ERROR: {e}]\n")
+                f.write(f"{'?':>15}  {'?':<20}  {fp.relative_to(archive_root)}  [ERROR: {e}]\n")
 
         if failed:
             f.write("\n" + "=" * 100 + "\n")
             f.write("FAILED FILES (NOT included in zip):\n")
             f.write("-" * 100 + "\n")
             for fp in sorted(failed, key=lambda p: str(p)):
-                f.write(f"  {fp.relative_to(source)}\n")
+                f.write(f"  {fp.relative_to(archive_root)}\n")
 
 
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 
-def main() -> int:
+def run_section(section_key: str, args: argparse.Namespace, home: Path) -> int:
     """
-    Top-level orchestration. Returns an exit code:
-        0 = success
-        1 = pre-flight check failure (cloud-only files, missing source, etc.)
-        2 = run failure (zip creation crashed)
-    """
-    parser = argparse.ArgumentParser(
-        description="Create a timestamped backup of NHG Field data.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Scan and report, but don't create the zip.")
-    parser.add_argument("--verbose", action="store_true",
-                        help="Show debug-level logging on console.")
-    parser.add_argument("--force", action="store_true",
-                        help="Overwrite if a backup with this exact timestamp exists.")
-    parser.add_argument("--allow-cloud", action="store_true",
-                        help="Proceed even if cloud-only files are found "
-                             "(NOT recommended -- will trigger huge downloads).")
-    args = parser.parse_args()
+    Execute one backup section end-to-end. Returns the exit code for this
+    section (see main() for codes). This is the body of the old main(),
+    parameterized over a SECTIONS entry.
 
-    # Resolve paths based on the current user
-    home = get_user_home()
-    source = home / SOURCE_SUBPATH
-    dest_dir = home / DEST_SUBPATH
+    Each section gets its own zip, sidecars, log, and timestamp. Running
+    multiple sections in one invocation produces independent artifact sets.
+    """
+    cfg = SECTIONS[section_key]
+
+    # Resolve all paths against the current user's home directory.
+    archive_root = home / cfg["archive_root_subpath"]
+    sources = [home / sp for sp in cfg["source_subpaths"]]
+    dest_dir = home / cfg["dest_subpath"]
+    extra_excludes = cfg["extra_excluded_relpaths"]
+    output_prefix = cfg["output_prefix"]
+    section_label = section_key.capitalize()
 
     # Build timestamped output filenames. Including HHMM allows multiple
     # runs per day without collision (per user request).
     timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
-    base_name = f"NHG_Backup_{timestamp}"
+    base_name = f"{output_prefix}_{timestamp}"
     zip_path = dest_dir / f"{base_name}.zip"
     sha_path = dest_dir / f"{base_name}.sha256"
     manifest_path = dest_dir / f"{base_name}_manifest.txt"
@@ -467,21 +567,33 @@ def main() -> int:
     # where 14_backups doesn't exist yet on a fresh setup.
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # Set up logging now that we know where the log file goes
+    # Set up logging now that we know where the log file goes. setup_logging
+    # clears prior handlers, so when we run multiple sections in sequence
+    # each section's log file gets only its own messages (no leakage from
+    # a previous section's run).
     logger = setup_logging(log_path, verbose=args.verbose)
 
     logger.info("=" * 70)
-    logger.info("NHG Field Data Backup")
+    logger.info(f"NHG {section_label} Backup")
     logger.info("=" * 70)
-    logger.info(f"Source:      {source}")
-    logger.info(f"Destination: {dest_dir}")
-    logger.info(f"Mode:        {'DRY RUN' if args.dry_run else 'LIVE'}")
+    logger.info(f"Section:      {section_key}")
+    logger.info(f"Archive root: {archive_root}")
+    for src in sources:
+        logger.info(f"Source:       {src}")
+    logger.info(f"Destination:  {dest_dir}")
+    logger.info(f"Mode:         {'DRY RUN' if args.dry_run else 'LIVE'}")
     start_time = time.time()
 
-    # -- Pre-flight check 1: source exists --------------------------------
-    if not source.is_dir():
-        logger.error(f"Source folder does not exist: {source}")
+    # -- Pre-flight check 1: archive root + every source exists -----------
+    if not archive_root.is_dir():
+        logger.error(f"Archive root does not exist: {archive_root}")
         logger.error("Is OneDrive synced? Is the path correct?")
+        return 1
+    missing = [s for s in sources if not s.is_dir()]
+    if missing:
+        for s in missing:
+            logger.error(f"Source folder does not exist: {s}")
+        logger.error("Aborting this section. Verify OneDrive sync and folder names.")
         return 1
 
     # -- Pre-flight check 2: zip doesn't already exist (unless --force) ---
@@ -502,7 +614,9 @@ def main() -> int:
         logger.warning(f"Could not check free space: {e}")
 
     # -- Scan: find files, detect cloud-only ------------------------------
-    files, cloud_only, total_size = scan_source(source, logger)
+    files, cloud_only, total_size = scan_sources(
+        sources, archive_root, extra_excludes, logger,
+    )
 
     # -- Pre-flight check 4: no cloud-only files (unless --allow-cloud) ---
     if cloud_only and not args.allow_cloud:
@@ -516,7 +630,7 @@ def main() -> int:
         logger.error("")
         logger.error("First 10 offending files:")
         for fp in cloud_only[:10]:
-            logger.error(f"  {fp.relative_to(source)}")
+            logger.error(f"  {fp.relative_to(archive_root)}")
         if len(cloud_only) > 10:
             logger.error(f"  ... and {len(cloud_only) - 10:,} more")
         logger.error("=" * 70)
@@ -550,7 +664,7 @@ def main() -> int:
 
     # -- Create the zip ---------------------------------------------------
     try:
-        succeeded, failed = create_zip(files, source, zip_path, total_size, logger)
+        succeeded, failed = create_zip(files, archive_root, zip_path, total_size, logger)
     except Exception as e:
         # Catch-all for systemic failures (disk full, OneDrive disconnect,
         # etc.) Per error-handling policy, individual file errors are
@@ -577,7 +691,7 @@ def main() -> int:
     write_manifest(
         # Manifest reflects what actually made it into the zip
         [f for f in files if f not in failed],
-        source, manifest_path, failed, 0, logger,
+        archive_root, sources, section_label, manifest_path, failed, logger,
     )
 
     # -- Summary ----------------------------------------------------------
@@ -586,7 +700,7 @@ def main() -> int:
     ratio = (1 - zip_size / total_size) * 100 if total_size > 0 else 0
 
     logger.info("=" * 70)
-    logger.info("BACKUP COMPLETE")
+    logger.info(f"BACKUP COMPLETE ({section_label})")
     logger.info(f"Files included:     {succeeded:,}")
     logger.info(f"Files failed:       {len(failed):,}")
     logger.info(f"Original size:      {format_size(total_size)}")
@@ -601,6 +715,61 @@ def main() -> int:
     return 0 if not failed else 2
 
 
+def main() -> int:
+    """
+    Top-level orchestration. Parses arguments, decides which section(s) to
+    run, and aggregates exit codes across them.
+
+    Exit codes:
+        0 = all selected sections succeeded
+        1 = pre-flight check failure in at least one section
+        2 = run failure (zip crash or per-file failures) in at least one section
+    Higher codes win when multiple sections are selected, so a 0+2 combo
+    surfaces as 2 and gets flagged by Task Scheduler.
+    """
+    parser = argparse.ArgumentParser(
+        description="Create timestamped backups of NHG OneDrive folders.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--section",
+        choices=["field", "group", "all"],
+        default="all",
+        help="Which section to back up. Default: all (runs every section).",
+    )
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Scan and report, but don't create the zip.")
+    parser.add_argument("--verbose", action="store_true",
+                        help="Show debug-level logging on console.")
+    parser.add_argument("--force", action="store_true",
+                        help="Overwrite if a backup with this exact timestamp exists.")
+    parser.add_argument("--allow-cloud", action="store_true",
+                        help="Proceed even if cloud-only files are found "
+                             "(NOT recommended -- will trigger huge downloads).")
+    args = parser.parse_args()
+
+    home = get_user_home()
+
+    # Decide which sections to run. Order matters: field first (historical
+    # default), then group. "all" runs both; sections run independently so
+    # a failure in one does not abort the other.
+    if args.section == "all":
+        section_keys = ["field", "group"]
+    else:
+        section_keys = [args.section]
+
+    worst_code = 0
+    for key in section_keys:
+        # We deliberately do not catch exceptions here: if run_section throws
+        # an unexpected error, we want the traceback visible (Task Scheduler
+        # will capture stderr). Expected failures inside run_section already
+        # return a non-zero exit code.
+        code = run_section(key, args, home)
+        if code > worst_code:
+            worst_code = code
+
+    return worst_code
+
+
 if __name__ == "__main__":
     sys.exit(main())
- 
